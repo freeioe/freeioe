@@ -49,6 +49,9 @@ end
 local function bind_func(serial, name)
 	serial[name] = function(obj, ...)
 		local port = obj._port
+		if not port._p then
+			return nil, "Serial already closed"
+		end
 		assert(port, "port does not exits")
 		return port[name](port, ...)
 	end
