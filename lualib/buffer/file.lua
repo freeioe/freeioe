@@ -150,10 +150,8 @@ function fb:start(data_callback, batch_callback)
 			if #self._buffer > 0 then
 				self:_dump_buffer_to_file(self._buffer)
 				self._buffer = {}
-			else
-				-- _dump_buffer_to_file will trigger _save_index
-				self:_save_index()
 			end
+			self:_save_index()
 		end
 	end)
 end
@@ -226,7 +224,7 @@ function fb:_dump_buffer_to_file(buffer)
 		self:_load_next_file()
 	end
 
-	self:_save_index()
+	--- 索引由fork循环按 _index_save 周期(最小5s)定时保存，避免高频dump时每4096条双写磁盘
 end
 
 function fb:_push(...)

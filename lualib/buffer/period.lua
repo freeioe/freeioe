@@ -13,7 +13,16 @@ function pb:initialize(period, max_buf_size, max_batch_size)
 	self._max_size = max_buf_size
 	self._max_batch_size = max_batch_size or 1024
 	self._buf = {}
+	self._head = 1	--- 有效数据起始偏移（_buf[self._head..#self._buf]为有效区，drop时仅前进偏移）
 	self._cb = nil
+end
+
+--- 压缩缓冲区：将有效数据移到数组头部（一次性O(n)，摊销后O(1)/条）
+function pb:_compact()
+	if self._head > 1 then
+		self._buf = table.move(self._buf, self._head, #self._buf, 1, {})
+		self._head = 1
+	end
 end
 
 --- Push one data into buffer
@@ -27,24 +36,36 @@ function pb:push(...)
 		return
 	end
 
-	--- Drop data if bigger than size
-	while #self._buf > self._max_size do
+	--- 超限时丢弃最老数据（head偏移方式，每条O(1)。
+	--- 旧的 table.remove(self._buf, 1) 每条要memmove整个数组(10万级约1.6MB)，满载时是消费速率瓶颈）
+	local oversize = (#self._buf - self._head + 1) - self._max_size
+	while oversize > 0 do
 		--- Call data drop callback if has
+		local data = self._buf[self._head]
 		if self._drop_cb then
-			local data = self._buf[1]
 			self._drop_cb(table.unpack(data))
 		end
 
 		--log.trace("Drop one data")
-		table.remove(self._buf, 1)
+		self._head = self._head + 1
+		oversize = oversize - 1
+	end
+
+	--- 已丢弃条目达到阈值时压缩一次，释放其占用的内存
+	if self._head >= 512 then
+		self:_compact()
 	end
 end
 
 function pb:_push_front(val_list)
+	--- 先压缩使有效数据从下标1开始
+	self:_compact()
+
 	--log.trace("_push_front", #self._buf, #val_list)
 	-- If there is no new data
 	if #self._buf == 0 then
 		self._buf = val_list
+		self._head = 1
 		return
 	end
 
@@ -56,6 +77,7 @@ function pb:_push_front(val_list)
 	--- Check max size
 	if #val_list <= self._max_size then
 		self._buf = val_list
+		self._head = 1
 		return
 	end
 
@@ -65,6 +87,7 @@ function pb:_push_front(val_list)
 
 	--- Update buffer
 	self._buf = table.move(val_list, drop_size + 1, #val_list, 1, {})
+	self._head = 1
 
 	if not self._drop_cb then
 		return
@@ -83,8 +106,10 @@ function pb:fire_all(cb)
 	--log.trace("Buffer size", #self._buf)
 
 	--- swap buffer in case callback will pause
+	self:_compact()
 	local buf = self._buf
 	self._buf = {}
+	self._head = 1
 
 	if #buf <= 0 then
 		return true
@@ -138,7 +163,7 @@ function pb:reinit(period, size)
 end
 
 function pb:size()
-	return #self._buf
+	return #self._buf - self._head + 1
 end
 
 function pb:period()
