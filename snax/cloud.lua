@@ -691,7 +691,7 @@ local Handler = {
 		local key_cb = function(data)
 			return key_prefix..data[1]..'/'..data[2], 3
 		end
-		local batch = 1024
+		local batch = data_upload_max_dpp -- 使用 max dpp同样的数值
 		local offset = 1
 		while offset <= #datas do
 			local last = math.min(offset + batch - 1, #datas)

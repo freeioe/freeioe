@@ -295,27 +295,51 @@ end
 
 ---
 -- 批量设置多个输入属性
--- 接受表格式 {input, prop, value, timestamp, quality}
+-- 接受表格式 {{input, prop, value, timestamp, quality}, ...}
 -- 或对象格式 {{input=, prop=, value=, timestamp=, quality=}, ...}
--- @param ...: 输入数据的可变参数
+-- @param data_list: 输入的数组数据
 -- @return: 成功返回true，失败返回nil和错误信息
 ---
-function device:set_input_prop_batch(...)
-	local inputs = {...}
+function device:set_input_prop_batch(data_list)
+	local inputs = data_list or {}
 	if #inputs == 0 then
 		return nil, 'No input data'
 	end
 
+	if self._guest then
+		assert(self._secret, "Device permission denied!")
+		local secret = dc.get("DEVICE_SECRET", self._sn)
+		assert(secret, "Device permission denied!")
+		assert(secret == self._secret, "Device secret is not correct")
+	end
+
+	local now = ioe.time()
+
+	local dropped = 0
 	if inputs[1].input then
 		local map_inputs = {}
 		for _, v in ipairs(inputs) do
-			map_inputs[#map_inputs + 1] = {v.input, v.prop, v.value, v.timestamp or ioe.time(), v.quality or 0 }
+			if v.input then
+				map_inputs[#map_inputs + 1] = {v.input, v.prop, v.value, v.timestamp or now, v.quality or 0 }
+			else
+				dropped = dropped + 1
+			end
+		end
+		if dropped > 0 then
+			self._logger:warning("Missing input name in batch data, dropped count:"..dropped)
 		end
 		inputs = map_inputs
 	else
 		for _, v in ipairs(inputs) do
-			v[4] = v[4] or ioe.time()
-			v[5] = v[5] or 0
+			if #v > 2 then
+				v[4] = v[4] or now
+				v[5] = v[5] or 0
+			else
+				dropped = dropped + 1
+			end
+		end
+		if dropped > 0 then
+			self._logger:warning("Invalid batch data item(expected {input, prop, value, ...}), dropped count:"..dropped)
 		end
 	end
 
@@ -343,11 +367,20 @@ function device:set_input_prop_batch(...)
 			end
 
 			local is_changed = true
+			local old = iv[prop]
 			if self._cov then
-				is_changed = self._cov:changed(iv[prop], value, timestamp, quality, self._cov_opt)
+				is_changed = self._cov:changed(old, value, timestamp, quality, self._cov_opt)
 			end
 
-			iv[prop] = {value=value, timestamp=timestamp, quality=quality}
+			if old then
+				--- 复用旧镜像表（避免每点新分配20万表/轮触发GC尖峰）
+				--- dc快照(merge)引用同一张表，原地改写后快照内容仍为当前值，语义安全
+				old.value = value
+				old.timestamp = timestamp
+				old.quality = quality
+			else
+				iv[prop] = {value=value, timestamp=timestamp, quality=quality}
+			end
 
 			if is_changed then
 				self._input_dirty[input] = true
