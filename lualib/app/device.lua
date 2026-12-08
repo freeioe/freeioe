@@ -76,14 +76,49 @@ function device:initialize(api, sn, props, guest, secret)
 	if USE_NEW_BATCH_UPDATE then
 		self._data_cache_map = {}
 		self._data_cache_map_token = {}
+		--- 本地输入值缓存（dc 中的 INPUT 镜像由此批量刷新，避免每tag一次RPC）
+		self._input_values = {}
+		self._input_dirty = {}
 		skynet.fork(function()
 			while not self._close_wait do
 				skynet.sleep(300, self._data_cache_map_token)
+				--- COV ttl 周期重发（值未变化但超时的点重新发布一次，并刷新镜像时间戳）
+				--- 先于 dirty merge 执行，使重发点在本轮即刷入 dc
+				if self._cov and self._cov_opt and self._cov_opt.ttl then
+					local ttl = self._cov_opt.ttl
+					local now = ioe.time()
+					for input, props in pairs(self._input_values) do
+						for prop, v in pairs(props) do
+							if (v.quality or 0) == 0 and (now - (v.timestamp or 0)) >= ttl then
+								v.timestamp = now
+								self._input_dirty[input] = true
+								self:_publish_input(input, prop, v.value, now, v.quality or 0)
+							end
+						end
+					end
+				end
 				if #self._data_cache_map > 0 then
 					skynet.sleep(5) -- 等待更多数据到来
 					local data = self._data_cache_map
 					self._data_cache_map = {}
 					self._data_chn:publish('input_batch', self._app_name, self._sn, data)
+				end
+				if next(self._input_dirty) then
+					local dirty = self._input_dirty
+					self._input_dirty = {}
+					local values = {}
+					for input in pairs(dirty) do
+						values[input] = self._input_values[input]
+					end
+					if not dc.merge then
+						if not self._guest then
+							dc.set('INPUT', self._sn, values)
+						else
+							self._logger:warning("skynet is too old, guest device cannot update device snapshot")
+						end
+					else
+						dc.merge('INPUT', self._sn, values)
+					end
 				end
 			end
 			skynet.wakeup(self._close_wait)
@@ -102,11 +137,14 @@ function device:_cleanup()
 	self._sn = nil
 	self._props = nil
 	self._inputs_map = nil
+	self._input_values = nil
+	self._input_dirty = nil
 	self._data_chn = nil
 	self._ctrl_chn = nil
 	self._comm_chn = nil
 	self._api = nil
 	self._cov = nil
+	self._cov_opt = nil
 end
 
 ---
@@ -124,9 +162,6 @@ function device:cleanup()
 		skynet.sleep(200, self._close_wait)
 	end
 
-	if self._cov then
-		self._cov:stop()
-	end
 	for _, s in ipairs(self._stats) do
 		s:cleanup()
 	end
@@ -179,10 +214,12 @@ function device:mod(inputs, outputs, commands)
 	for _, t in ipairs(inputs or {}) do
 		self._inputs_map[t.name] = t
 	end
-	dc.set('DEVICES', self._sn, self._props)
-	if self._cov then
-		self._cov:clean()
+	if self._input_values then
+		--- 镜像即COV基准，一并清空
+		self._input_values = {}
+		self._input_dirty = {}
 	end
+	dc.set('DEVICES', self._sn, self._props)
 
 	self._data_chn:publish('mod_device', self._app_name, self._sn, self._props)
 	return true
@@ -223,7 +260,11 @@ end
 -- @return: value、timestamp、quality，未找到返回nil
 ---
 function device:get_input_prop(input, prop)
-	local t = dc.get('INPUT', self._sn, input, prop)
+	local iv = self._input_values and self._input_values[input]
+	local t = iv and iv[prop]
+	if not t then
+		t = dc.get('INPUT', self._sn, input, prop)
+	end
 	if t then
 		return t.value, t.timestamp, t.quality
 	end
@@ -244,8 +285,12 @@ function device:_publish_input(input, prop, value, timestamp, quality)
 		return self._data_chn:publish('input', self._app_name, self._sn, input, prop, value, timestamp, quality)
 	end
 	--- 数据触发的新模式
-	self._data_cache_map[#self._data_cache_map + 1] = { input, prop, value, timestamp, quality }
-	skynet.wakeup(self._data_cache_map_token)
+	local cache = self._data_cache_map
+	cache[#cache + 1] = { input, prop, value, timestamp, quality }
+	--- 仅在缓存从空变为非空时唤醒一次，避免唤醒洪泛导致skynet wakeup_queue O(n^2)排空
+	if #cache == 1 then
+		skynet.wakeup(self._data_cache_map_token)
+	end
 end
 
 ---
@@ -269,21 +314,59 @@ function device:set_input_prop_batch(...)
 		inputs = map_inputs
 	else
 		for _, v in ipairs(inputs) do
-			inputs[4] = inputs[4] or ioe.time()
-			inputs[5] = inputs[5] or 0
+			v[4] = v[4] or ioe.time()
+			v[5] = v[5] or 0
 		end
 	end
 
-	if self._cov then
-		local changed_inputs = self._cov:handle_batch(inputs)
-		if #changed_inputs == 0 then
-			return true -- 所有输入数据未变化
+	if not USE_NEW_BATCH_UPDATE then
+		--- legacy模式：逐条写dc并发布（不支持设备级COV）
+		for _, v in ipairs(inputs) do
+			dc.set('INPUT', self._sn, v[1], v[2], {value=v[3], timestamp=v[4], quality=v[5]})
+			self:_publish_input(v[1], v[2], v[3], v[4], v[5])
 		end
-		inputs = changed_inputs
+		return true
 	end
 
-	-- 将inputs复制到缓存映射中然后唤醒data_cache_map_token
-	table.move(inputs, 1, #inputs, #self._data_cache_map + 1, #self._data_cache_map)
+	--- 逐条更新本地镜像并做COV比较（镜像即旧值基准），仅变更数据进入发布链路
+	local changed = {}
+	for _, v in ipairs(inputs) do
+		local input, prop, value, timestamp, quality = v[1], v[2], v[3], v[4], v[5]
+
+		--- 拦截非法值类型（与cov:_handle一致，仅number/string/table有效）
+		local t = type(value)
+		if t == 'number' or t == 'string' or t == 'table' then
+			local iv = self._input_values[input]
+			if not iv then
+				iv = {}
+				self._input_values[input] = iv
+			end
+
+			local is_changed = true
+			if self._cov then
+				is_changed = self._cov:changed(iv[prop], value, timestamp, quality, self._cov_opt)
+			end
+
+			iv[prop] = {value=value, timestamp=timestamp, quality=quality}
+
+			if is_changed then
+				self._input_dirty[input] = true
+				changed[#changed + 1] = v
+			end
+		else
+			self._logger:warning("Invalid value type "..t.." for "..self._sn.."/"..tostring(input).."/"..tostring(prop)..", skipped")
+		end
+	end
+
+	if #changed == 0 then
+		return true
+	end
+
+	-- 将变更数据复制到缓存映射中然后唤醒data_cache_map_token
+	local cache = self._data_cache_map
+	for _, v in ipairs(changed) do
+		cache[#cache + 1] = v
+	end
 	skynet.wakeup(self._data_cache_map_token)
 	-- TODO: 我们应该在这里sleep吗？
 
@@ -335,11 +418,31 @@ function device:set_input_prop(input, prop, value, timestamp, quality)
 	local timestamp = timestamp or ioe.time()
 	local quality = quality or 0
 
-	dc.set('INPUT', self._sn, input, prop, {value=value, timestamp=timestamp, quality=quality})
-	if not self._cov then
-		self:_publish_input(input, prop, value, timestamp, quality)
+	if USE_NEW_BATCH_UPDATE then
+		--- 写入本地缓存，由fork协程批量MERGE到dc（避免每tag一次RPC）
+		local iv = self._input_values[input]
+		if not iv then
+			iv = {}
+			self._input_values[input] = iv
+		end
+
+		--- COV: 覆盖前的本地镜像旧值即为变更比较基准（无需独立retained缓存）
+		local changed = true
+		if self._cov then
+			changed = self._cov:changed(iv[prop], value, timestamp, quality, self._cov_opt)
+		end
+
+		iv[prop] = {value=value, timestamp=timestamp, quality=quality}
+
+		if changed then
+			--- 标记dc镜像刷新（变更数据同时进入发布缓存，由其唤醒刷新协程）
+			self._input_dirty[input] = true
+			self:_publish_input(input, prop, value, timestamp, quality)
+		end
 	else
-		self._cov:handle(input..'/'..prop, value, timestamp, quality)
+		dc.set('INPUT', self._sn, input, prop, {value=value, timestamp=timestamp, quality=quality})
+		--- legacy模式不支持设备级COV
+		self:_publish_input(input, prop, value, timestamp, quality)
 	end
 	return true
 end
@@ -468,12 +571,32 @@ function device:list_props()
 end
 
 ---
+-- 合并输入值视图：本地缓存覆盖dc镜像（本地缓存值总是最新）
+-- @return: {input = {prop = {value, timestamp, quality}}}
+---
+function device:_merged_input_values()
+	local dc_vals = dc.get('INPUT', self._sn) or {}
+	local local_vals = self._input_values
+	if not local_vals or next(local_vals) == nil then
+		return dc_vals
+	end
+	local merged = {}
+	for input, props in pairs(dc_vals) do
+		merged[input] = props
+	end
+	for input, props in pairs(local_vals) do
+		merged[input] = props
+	end
+	return merged
+end
+
+---
 -- 列出所有输入值并传递给回调
 -- @param data_cb: 回调函数(input, prop, value, timestamp, quality)
 ---
 function device:list_inputs(data_cb)
 	local inputs = self._props.inputs or {}
-	local input_vals = dc.get('INPUT', self._sn) or {}
+	local input_vals = self:_merged_input_values()
 	for _, v in ipairs(inputs) do
 		for prop, val in pairs(input_vals[v.name] or {}) do
 			data_cb(v.name, prop, val.value, val.timestamp, val.quality)
@@ -484,31 +607,28 @@ end
 ---
 -- 为输入配置值变化（COV）监控
 -- 启用后，仅发布实际发生变化的输入值
+-- 设备级COV直接复用 _input_values 本地镜像作为旧值基准（无需独立的retained缓存），
+-- 比较逻辑复用 cov.changed，ttl 周期重发由 fork 协程处理
 -- @param opt: COV选项表，nil表示禁用
 ---
 function device:cov(opt)
 	assert(not self._guest, "Device permission denied!")
 	if not opt then
 		self._cov = nil
+		self._cov_opt = nil
 	else
 		local COV = require 'cov'
-
-		self._cov = COV:new(function(key, value, timestamp, quality)
-			local input, prop = string.match(key, '^(.+)/([^/]+)')
-			assert(input and prop, "Bug found matching input/prop key")
-			return self:_publish_input(input, prop, value, timestamp, quality)
-		end, opt)
-
-		self._cov:start()
+		self._cov = COV
+		self._cov_opt = COV:normalize(opt)
 	end
 end
 
 ---
 -- 获取此设备的所有输入数据
--- @return: 来自数据中心的输入值表
+-- @return: 输入值表（本地缓存覆盖dc镜像）
 ---
 function device:data()
-	return dc.get('INPUT', self._sn)
+	return self:_merged_input_values()
 end
 
 ---
