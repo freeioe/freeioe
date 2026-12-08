@@ -39,7 +39,7 @@ local apps_devices_fired = nil
 
 --- Cloud options
 local enable_data_upload = nil				--- Whether upload device data (boolean)
-local data_upload_max_dpp = 1024			--- Max data upload data count per packet
+local data_upload_max_dpp = 4096			--- Max data upload data count per packet
 local cache_index_save = 5					--- Cache buffer index saving gap (seconds)
 local enable_data_one_short_cancel = nil	--- Whether enable data upload in one short time (time)
 local enable_stat_upload = nil				--- Whether upload device stat (boolean)
@@ -537,7 +537,7 @@ local function load_conf()
 	enable_comm_upload = datacenter.get("CLOUD", "COMM_UPLOAD")
 	enable_log_upload = datacenter.get("CLOUD", "LOG_UPLOAD")
 	enable_event_upload = tonumber(datacenter.get("CLOUD", "EVENT_UPLOAD") or 99)
-	data_upload_max_dpp = tonumber(datacenter.get("CLOUD", "DATA_UPLOAD_MAX_DPP") or 1024)
+	data_upload_max_dpp = tonumber(datacenter.get("CLOUD", "DATA_UPLOAD_MAX_DPP") or 4096)
 
 	--- For communication data applications list
 	enable_comm_upload_apps = datacenter.get("CLOUD", "COMM_UPLOAD_APPS") or {}
@@ -685,10 +685,20 @@ local Handler = {
 			return  -- Skip data
 		end
 
-		local changed = cov:handle_batch(datas, publish_data, function(data) 
-			return table.concat({sn, data[1], data[2]}, '/'), 3
-		end)
-		-- log.trace('on_input_batch pushed', #changed)
+		--- 大批量数据分片处理，片间让出协程，避免长时间阻塞cloud服务的其他消息
+		--- sn为整批固定前缀，提升为闭包变量，避免每条分配{sn,input,prop}临时table
+		local key_prefix = sn..'/'
+		local key_cb = function(data)
+			return key_prefix..data[1]..'/'..data[2], 3
+		end
+		local batch = 1024
+		local offset = 1
+		while offset <= #datas do
+			local last = math.min(offset + batch - 1, #datas)
+			cov:handle_batch(table.move(datas, offset, last, 1, {}), publish_data, key_cb)
+			offset = last + 1
+			skynet.sleep(0)
+		end
 	end,
 	on_output_result = function(app_src, priv, result, err)
 		log.trace('on_output_result', app_src, priv, result, err)
