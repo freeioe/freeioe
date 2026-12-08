@@ -7,18 +7,80 @@ local log = require 'utils.logger'.new()
 
 local cov = class("_ChangeOnValue_LIB")
 
+---
+-- 归一化COV选项（实例与设备级COV共用）
+-- @tparam table opt COV选项 {float_threshold, ttl, min_ttl_gap, disable}
+-- @treturn table 归一化后的选项
+---
+function cov.static:normalize(opt)
+	--- 生成新的选项表，不修改调用方传入的opt
+	local n = {
+		float_threshold = (opt and opt.float_threshold) or 0.000001,
+		try_convert_string = false,
+		min_ttl_gap = (opt and opt.min_ttl_gap) or 10,  -- 0.1 seconds
+		disable = opt and opt.disable,
+	}
+	local ttl = opt and tonumber(opt.ttl)
+	if ttl and ttl <= 0 then
+		ttl = nil
+	end
+	n.ttl = ttl
+
+	return n
+end
+
+---
+-- 比较新数据与旧保留值，判断是否变更（应触发发布）
+-- @tparam table old_v 旧值，支持两种格式：
+--   数组 {value, timestamp, quality}（cov实例retained map）
+--   哈希 {value=, timestamp=, quality=}（设备输入镜像）
+-- @param value 新值
+-- @tparam number timestamp 新时间戳
+-- @tparam number quality 新质量标志
+-- @tparam table opt 归一化后的COV选项（cov.normalize返回值）
+-- @treturn boolean true表示变更（应发布）
+---
+function cov.static:changed(old_v, value, timestamp, quality, opt)
+	local opt = opt or {}
+	if not old_v then
+		return true
+	end
+
+	--- 兼容数组/哈希两种旧值格式
+	local old_value, old_ts, old_quality
+	if old_v[2] then
+		old_value, old_ts, old_quality = old_v[1], old_v[2], old_v[3]
+	else
+		old_value, old_ts, old_quality = old_v.value, old_v.timestamp, old_v.quality
+	end
+
+	if opt.ttl and ((timestamp - (old_ts or 0)) >= opt.ttl) then
+		return true
+	end
+	if old_quality ~= quality then
+		return true
+	end
+
+	local t = type(value)
+	if t == 'number' or (t == 'string' and opt.try_convert_string and tonumber(value)) then
+		--- 旧值非数字（或不可转换）时无法做数值比较，视为变更
+		local old_num = tonumber(old_value)
+		if not old_num then
+			return true
+		end
+		return math.abs(value - old_num) > (opt.float_threshold or 0.000001)
+	elseif t == 'string' then
+		return value ~= old_value
+	elseif t == 'table' then
+		--- 保持原语义：完整比较三元（含时间戳）
+		return not tbl_equals({old_value, old_ts, old_quality}, {value, timestamp, quality}, true)
+	end
+	return true
+end
+
 function cov:initialize(cb, opt)
 	assert(cb)
-	local opt = opt or {}
-
-	opt.float_threshold = opt.float_threshold or 0.000001
-	opt.try_convert_string = false
-
-	opt.ttl = tonumber(opt.ttl)
-	if opt.ttl and opt.ttl <= 0 then
-		opt.ttl = nil
-	end
-	opt.min_ttl_gap = opt.min_ttl_gap or 10  -- 0.1 seconds
+	local opt = cov:normalize(opt)
 
 	self._cb = cb
 	self._opt = opt
@@ -39,88 +101,6 @@ function cov:clean_with_match(mfunc)
 	end
 end
 
-function cov:_handle_number(key, value, timestamp, quality, cb, nomore)
-	assert(nomore==nil)
-	assert(cb)
-	local opt = self._opt
-	local org_value = self._retained_map[key]
-	local new_value = {value, timestamp, quality}
-
-	if not org_value then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-	if opt.ttl and ((timestamp - org_value[2]) >= opt.ttl) then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-	if org_value[3] ~= quality then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-	if math.abs(value - org_value[1]) > opt.float_threshold then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-
-	return true
-end
-
-function cov:_handle_string(key, value, timestamp, quality, cb, nomore)
-	assert(nomore==nil)
-	assert(cb)
-	local opt = self._opt
-	local org_value = self._retained_map[key]
-	local new_value = {value, timestamp, quality}
-
-	if not org_value then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-	if opt.ttl and ((timestamp - org_value[2]) >= opt.ttl) then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-	if org_value[3] ~= quality then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-	if value ~= org_value[1] then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-
-	return true
-end
-
-function cov:_handle_table(key, value, timestamp, quality, cb, nomore)
-	assert(nomore==nil)
-	assert(cb)
-	local opt = self._opt
-	local org_value = self._retained_map[key]
-	local new_value = {value, timestamp, quality}
-
-	if not org_value then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-	if opt.ttl and ((timestamp - org_value[2]) >= opt.ttl) then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-	if org_value[3] ~= quality then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-
-	if not tbl_equals(org_value, new_value, true) then
-		self._retained_map[key] = new_value
-		return cb(key, value, timestamp, quality)
-	end
-
-	return true
-end
-
 function cov:_handle(key, value, timestamp, quality, cb, nomore)
 	assert(nomore==nil)
 	assert(key and value and timestamp)
@@ -130,22 +110,19 @@ function cov:_handle(key, value, timestamp, quality, cb, nomore)
 		return cb(key, value, timestamp, quality)
 	end
 
-	if type(value) == 'number' then
-		return self:_handle_number(key, value, timestamp, quality, cb)
-	elseif type(value) == 'string' then
-		if opt.try_convert_string then
-			local nval = tonumber(value)
-			if nval then
-				return self:_handle_number(key, value, timestamp, quality, cb)
-			end
-		end
-		return self:_handle_string(key, value, timestamp, quality, cb)
-	elseif type(value) == 'table' then
-		return self:_handle_table(key, value, timestamp, quality, cb)
-	else
+	local t = type(value)
+	if t ~= 'number' and t ~= 'string' and t ~= 'table' then
 		log.error('Value type error!!!')
 		return true
 	end
+
+	if cov:changed(self._retained_map[key], value, timestamp, quality, opt) then
+		local new_value = {value, timestamp, quality}
+		self._retained_map[key] = new_value
+		return cb(key, value, timestamp, quality)
+	end
+
+	return true
 end
 
 
